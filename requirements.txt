@@ -1,0 +1,6 @@
+streamlit==1.50.0
+edgartools==4.6.3
+hishel==0.1.5
+httpx
+pandas
+pyarrow
