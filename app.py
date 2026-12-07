@@ -4,8 +4,8 @@ import pyarrow.compute as pc
 import streamlit as st
 from edgar import Company, set_identity
 
-NUM_PERIODS = 8
-YEAR_TOLERANCE_DAYS = 45
+NUM_PERIODS = 8           # number of this fund's most recent reported periods to load
+YEAR_TOLERANCE_DAYS = 45  # how far a period end can drift from one year earlier
 SEC_TICKER_URL = "https://www.sec.gov/files/company_tickers_mf.json"
 
 
@@ -54,9 +54,19 @@ def prior_year_period(report_date, periods):
     return best[1] if best else None
 
 
+def holdings_frame(df):
+    """Return a holdings table with values in $mm and weights in percent."""
+    out = df[["name", "asset_category", "ticker", "value_usd", "pct_value"]].copy()
+    out["value_usd"] = pd.to_numeric(out["value_usd"])
+    out["pct_value"] = pd.to_numeric(out["pct_value"])
+    out["Value ($mm)"] = (out["value_usd"] / 1e6).round(1)
+    out["Weight %"] = out["pct_value"].round(2)
+    return out
+
+
 @st.cache_data(show_spinner=False, ttl="1d")
 def load_fund(ticker, identity):
-    """Return (summary_df, latest_holdings_df, fund_name, warnings) for a ticker."""
+    """Return (summary, holdings, flows, fund_name, warnings) for a ticker. Flows is None with one period."""
     set_identity(identity)
     headers = {"User-Agent": identity}
 
@@ -88,6 +98,7 @@ def load_fund(ticker, identity):
         yoy_net = float(funds[yoy_period].fund_info.net_assets) if yoy_period else None
         summary_rows.append({
             "Period End": report_date,
+            "Fund": funds[report_date].name.split(" - ")[-1].title(),
             "Holdings": len(funds[report_date].investments),
             "Net Assets ($B)": round(net / 1e9, 2),
             "Chg vs Prior Period %": None if prior_net is None else round((net / prior_net - 1) * 100, 2),
@@ -96,10 +107,28 @@ def load_fund(ticker, identity):
 
     latest = funds[ordered[-1]]
     fund_name = latest.name.split(" - ")[-1].title()
-    holdings = latest.investment_data()[["name", "asset_category", "ticker", "value_usd", "pct_value"]].copy()
-    holdings[["value_usd", "pct_value"]] = holdings[["value_usd", "pct_value"]].astype(float)
-    holdings = holdings.sort_values("value_usd", ascending=False).reset_index(drop=True)
-    return pd.DataFrame(summary_rows), holdings, fund_name, warnings
+    top = holdings_frame(latest.investment_data())
+
+    flows = None
+    if len(ordered) > 1:
+        top_second = holdings_frame(funds[ordered[-2]].investment_data())
+        merged = top.merge(top_second, on="name", how="outer", suffixes=("_latest", "_second"))
+        merged["Flow ($mm)"] = merged["Value ($mm)_latest"].fillna(0) - merged["Value ($mm)_second"].fillna(0)
+        flows = merged[["name", "Flow ($mm)"]].sort_values("Flow ($mm)", ascending=False).reset_index(drop=True)
+        flows = flows.rename(columns={"name": "Investment"})
+        flows["Flow ($mm)"] = flows["Flow ($mm)"].map("{:,.1f}".format)
+
+    top_display = top[["name", "Value ($mm)", "Weight %"]].sort_values("Weight %", ascending=False).reset_index(drop=True)
+    top_display = top_display.rename(columns={"name": "Investment"})
+    top_display["Value ($mm)"] = top_display["Value ($mm)"].map("{:,.1f}".format)
+    top_display["Weight %"] = top_display["Weight %"].map("{:.2f}%".format)
+
+    summary_display = pd.DataFrame(summary_rows)
+    summary_display["Net Assets ($B)"] = summary_display["Net Assets ($B)"].map("{:,.2f}".format)
+    for col in ["Chg vs Prior Period %", "Chg vs 1 Yr Prior %"]:
+        summary_display[col] = summary_display[col].map(lambda x: "{:.2f}%".format(x) if pd.notnull(x) else "")
+
+    return summary_display, top_display, flows, fund_name, warnings
 
 
 st.set_page_config(page_title="Fund Holdings", layout="wide")
@@ -112,7 +141,7 @@ if run and ticker:
     identity = get_identity()
     with st.spinner(f"Loading the last {NUM_PERIODS} reports for {ticker.upper()} from SEC EDGAR. This can take several minutes."):
         try:
-            summary_df, holdings, fund_name, warnings = load_fund(ticker, identity)
+            summary_df, top_display, flows, fund_name, warnings = load_fund(ticker, identity)
         except ValueError as err:
             st.error(str(err))
             st.stop()
@@ -120,8 +149,12 @@ if run and ticker:
     st.subheader(f"{ticker.upper()} - {fund_name}")
     st.dataframe(summary_df, hide_index=True)
 
-    st.subheader("Latest holdings")
-    st.dataframe(holdings, hide_index=True)
+    st.subheader("Top holdings (latest period)")
+    st.dataframe(top_display, hide_index=True)
+
+    if flows is not None:
+        st.subheader("Period-over-period flows ($mm)")
+        st.dataframe(flows, hide_index=True)
 
     for message in warnings:
         st.warning(message)
